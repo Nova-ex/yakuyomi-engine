@@ -5,6 +5,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextDirectionHeuristic
+import android.text.TextDirectionHeuristics
+import android.text.TextPaint
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.min
@@ -13,30 +18,77 @@ import kotlin.math.roundToInt
 /** 排版方向。AUTO＝依內容（CJK 直排、純英數橫排），對應 m-i-t config 的 direction:auto。 */
 enum class TextOrientation { VERTICAL, HORIZONTAL, AUTO }
 
+/** Font choice resolved per region by [Renderer.selectFont]. */
+enum class FontSelection { DEFAULT, BUNDLED_ARABIC }
+
 /**
  * 排版（純文字框法，可靠）：定位 + 大小都用文字框，框適度放大（[RenderConfig.expandW]/[RenderConfig.expandH]）給呼吸空間。
  * 對齊 parity/typeset_parity.py（§4 第二層：同輸入近輸出）。
  *   不靠氣泡 flood-fill——相鄰氣泡會連通成一塊、整個算錯，已棄用。
  *   直排：CJK 上→下、欄右→左、向上對齊、每欄少 [RenderConfig.colTrim] 字（縮短欄長、減少凸出）、標點旋轉、短 ASCII 串縱中橫（tate-chu-yoko，見 [RenderConfig.tateChuYoko]）。
- *   橫排：左→右、上→下、向上對齊。
+ *   橫排：左→右、上→下、向上對齊；阿拉伯文強制水平 RTL 排版（StaticLayout + HarfBuzz 連字、不斷詞、圓角描邊先畫再填色）。
  *   文字色：[RenderConfig.colorMode]=auto 取去字後背景亮度判黑/白字（白底黑字、黑底白字）；OCR color head 色相太雜不採用。
  * ★ 後續：字型可選。
  */
 object Renderer {
+
+    /** Returns true if [ch] belongs to any Arabic Unicode block. */
+    fun isArabicChar(ch: Char): Boolean {
+        val o = ch.code
+        return o in 0x0600..0x06FF ||
+            o in 0x0750..0x077F ||
+            o in 0x08A0..0x08FF ||
+            o in 0xFB50..0xFDFF ||
+            o in 0xFE70..0xFEFF
+    }
+
+    /** Returns true if [text] contains any Arabic script character. */
+    fun containsArabic(text: String): Boolean = text.any { isArabicChar(it) }
+
+    /**
+     * Selects the bundled Arabic font whenever [targetLangName] is Arabic OR [text] contains Arabic
+     * Unicode blocks, leaving CJK/Latin font selection untouched for all other languages.
+     */
+    fun selectFont(text: String, targetLangName: String = ""): FontSelection =
+        if (TranslatorConfig.isArabicTarget(targetLangName) || containsArabic(text)) {
+            FontSelection.BUNDLED_ARABIC
+        } else {
+            FontSelection.DEFAULT
+        }
+
+    /**
+     * Resolves whether a text region should be laid out vertically.
+     * Arabic text and Arabic target-language regions are ALWAYS forced horizontal (never vertical).
+     */
+    fun shouldUseVertical(
+        orientation: TextOrientation,
+        regionDirection: String,
+        text: String,
+        targetLangName: String = "",
+    ): Boolean {
+        if (containsArabic(text) || TranslatorConfig.isArabicTarget(targetLangName)) return false
+        return when (orientation) {
+            TextOrientation.AUTO -> regionDirection == "v" // 跟著偵測到的原文方向（對齊 m-i-t），不再無腦直排
+            TextOrientation.VERTICAL -> true
+            TextOrientation.HORIZONTAL -> false
+        }
+    }
 
     fun render(
         page: Bitmap,
         regions: List<TextRegion>,
         cfg: RenderConfig = RenderConfig(),
         tf: Typeface? = null,
+        arabicTf: Typeface? = null,
     ): Bitmap {
         val out = page.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(out)
-        val face = tf ?: Typeface.DEFAULT
-        val fill = Paint().apply { color = Color.BLACK; isAntiAlias = true; typeface = face }
+        val defaultFace = tf ?: Typeface.DEFAULT
+        var resolvedArabicFace: Typeface? = arabicTf
+        val fill = Paint().apply { color = Color.BLACK; isAntiAlias = true; typeface = defaultFace }
         val stroke = Paint().apply {
             color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 4f
-            isAntiAlias = true; typeface = face
+            isAntiAlias = true; typeface = defaultFace
         }
         for (region in regions) {
             val text = region.translatedText.ifBlank { region.sourceText }
@@ -45,11 +97,16 @@ object Renderer {
             val (fillColor, outlineColor) = textColors(page, region, cfg)
             fill.color = fillColor
             stroke.color = outlineColor
-            val vertical = when (cfg.orientation) {
-                TextOrientation.AUTO -> region.direction == "v" // 跟著偵測到的原文方向（對齊 m-i-t），不再無腦直排
-                TextOrientation.VERTICAL -> true
-                TextOrientation.HORIZONTAL -> false
+            val fontChoice = selectFont(text, cfg.targetLangName)
+            val regionFace = if (fontChoice == FontSelection.BUNDLED_ARABIC) {
+                resolvedArabicFace ?: EngineFonts.arabicTypeface().also { resolvedArabicFace = it } ?: defaultFace
+            } else {
+                defaultFace
             }
+            fill.typeface = regionFace
+            stroke.typeface = regionFace
+            val useArabicRtl = fontChoice == FontSelection.BUNDLED_ARABIC
+            val vertical = shouldUseVertical(cfg.orientation, region.direction, text, cfg.targetLangName)
             // 斜框：繞區域中心旋轉畫布、用去傾斜框排版。
             // 旋轉方向經 PCA 量測對齊 m-i-t 樣本：region 正角＝文字右端下斜。
             // Android Canvas 正角＝順時針（y 朝下）＝右端下斜 → 直接 +angle（parity 用 PIL、正角逆時針故取 -angle）。
@@ -62,8 +119,11 @@ object Renderer {
             } else {
                 x0 = region.x0; y0 = region.y0; x1 = region.x1; y1 = region.y1
             }
-            if (vertical) drawVertical(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt)
-            else drawHorizontal(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt)
+            when {
+                vertical -> drawVertical(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt)
+                useArabicRtl -> drawArabicHorizontal(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt)
+                else -> drawHorizontal(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt)
+            }
             if (rotate) canvas.restore()
         }
         return out
@@ -230,6 +290,122 @@ object Renderer {
         }
     }
 
+    /**
+     * RTL Arabic horizontal typesetting via Android [StaticLayout.Builder] + HarfBuzz.
+     * - Forces horizontal layout and bypasses CJK kinsoku / character-level wrapping.
+     * - Uses [TextDirectionHeuristics.RTL] (when Arabic chars are present) / [TextDirectionHeuristics.FIRSTSTRONG_RTL]
+     *   and [Layout.Alignment.ALIGN_CENTER] so cursive ligatures and bidi punctuation shape properly.
+     * - Never splits inside an Arabic word: adaptive sizing ensures the longest word fits inside the
+     *   bubble bounding box with safe padding, and widens the layout floor only if needed at [RenderConfig.fontSizeMin].
+     * - Draws the scaled outline pass (`Paint.Style.STROKE`, `Paint.Join.ROUND`) via [StaticLayout.draw]
+     *   first, then draws the `Paint.Style.FILL` pass directly on top at the exact same coordinates so
+     *   cursive Arabic connections stay unbroken.
+     */
+    private fun drawArabicHorizontal(
+        canvas: Canvas,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        text: String,
+        fill: Paint,
+        stroke: Paint,
+        cfg: RenderConfig,
+        onArt: Boolean = false,
+    ) {
+        val normalized = normalizeArabicText(text)
+        if (normalized.isEmpty()) return
+
+        val boxW = (x1 - x0) * cfg.expandW
+        val boxH = (y1 - y0) * cfg.expandH
+        val padW = (boxW * ARABIC_PAD_RATIO).coerceAtLeast(ARABIC_MIN_PAD_PX)
+        val padH = (boxH * ARABIC_PAD_RATIO).coerceAtLeast(ARABIC_MIN_PAD_PX)
+        val availW = maxOf(16, (boxW - 2f * padW).roundToInt())
+        val availH = maxOf(16f, boxH - 2f * padH)
+
+        val words = extractWords(normalized)
+        val textDir = if (containsArabic(normalized)) {
+            TextDirectionHeuristics.RTL
+        } else {
+            TextDirectionHeuristics.FIRSTSTRONG_RTL
+        }
+
+        val measurePaint = TextPaint(fill).apply {
+            style = Paint.Style.FILL
+            isAntiAlias = true
+        }
+
+        var fittedSize = cfg.fontSizeMin
+        val startSize = min(availH.toInt(), cfg.fontSizeMax).coerceAtLeast(cfg.fontSizeMin)
+        var s = startSize
+        while (s >= cfg.fontSizeMin) {
+            measurePaint.textSize = s.toFloat()
+            val maxWordW = words.maxOfOrNull { measurePaint.measureText(it) } ?: 0f
+            if (maxWordW <= availW) {
+                val candidate = buildArabicStaticLayout(normalized, measurePaint, availW, textDir)
+                if (candidate.height <= availH) {
+                    fittedSize = s
+                    break
+                }
+            }
+            s--
+        }
+
+        val finalSize = maxOf(cfg.fontSizeMin, (fittedSize * cfg.fontScale).roundToInt())
+        val strokeW = maxOf(2f, finalSize * (if (onArt) cfg.artStrokeRatio else STROKE_RATIO))
+
+        val layoutPaint = TextPaint(fill).apply {
+            textSize = finalSize.toFloat()
+            style = Paint.Style.FILL
+            isAntiAlias = true
+        }
+        // Guarantee no Arabic word splits mid-word even in an ultra-narrow bubble at fontSizeMin.
+        val minWordWidth = ceil(words.maxOfOrNull { layoutPaint.measureText(it) } ?: 0f).toInt()
+        val layoutWidth = maxOf(availW, minWordWidth)
+        val layout = buildArabicStaticLayout(normalized, layoutPaint, layoutWidth, textDir)
+
+        val cx = (x0 + x1) / 2f
+        val cy = (y0 + y1) / 2f
+        val left = cx - layoutWidth / 2f
+        val top = cy - layout.height / 2f
+
+        canvas.save()
+        canvas.translate(left, top)
+        if (cfg.fontBorder) {
+            layoutPaint.style = Paint.Style.STROKE
+            layoutPaint.strokeJoin = Paint.Join.ROUND
+            layoutPaint.strokeCap = Paint.Cap.ROUND
+            layoutPaint.strokeMiter = 4f
+            layoutPaint.strokeWidth = strokeW
+            layoutPaint.color = stroke.color
+            layout.draw(canvas)
+        }
+        layoutPaint.style = Paint.Style.FILL
+        layoutPaint.color = fill.color
+        layout.draw(canvas)
+        canvas.restore()
+    }
+
+    private fun buildArabicStaticLayout(
+        text: String,
+        paint: TextPaint,
+        width: Int,
+        textDir: TextDirectionHeuristic,
+    ): StaticLayout = StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
+        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+        .setTextDirection(textDir)
+        .setLineSpacing(0f, ARABIC_LINE_SPACING)
+        .setIncludePad(false)
+        .setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED)
+        .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+        .build()
+
+    internal fun normalizeArabicText(text: String): String =
+        text.replace("\r\n", "\n").replace('\r', '\n').trim()
+
+    internal fun extractWords(text: String): List<String> =
+        text.split(WHITESPACE_RE).filter { it.isNotEmpty() }
+
     private fun drawCharVertical(canvas: Canvas, ch: Char, cx: Float, cyc: Float, fill: Paint, stroke: Paint, border: Boolean) {
         val s = ch.toString()
         val w = fill.measureText(s)
@@ -258,6 +434,10 @@ object Renderer {
 
     private const val ASCENT = 0.82f
     private const val STROKE_RATIO = 0.10f  // 描邊寬＝字級×此比例（隨字級縮放）
+    private const val ARABIC_PAD_RATIO = 0.05f
+    private const val ARABIC_MIN_PAD_PX = 3f
+    private const val ARABIC_LINE_SPACING = 1.08f
+    private val WHITESPACE_RE = Regex("""\s+""")
     private const val MAX_TCY = 4  // 縱中橫一格最多併幾個 ASCII（涵蓋 2 位數年齡、4 位數年份；更長退回逐字避免壓太扁）
     private const val ROTATE_CHARS = "ー－—―‐~〜～…‥（）()「」『』【】〔〕［］｛｝〈〉《》＜＞<>｜|：;"
     // 行頭禁則：不可置於欄/行開頭（收尾標點、小假名）→ 併回前一欄/行（kinsoku）

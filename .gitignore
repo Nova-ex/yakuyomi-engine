@@ -58,6 +58,7 @@ proguard/
 # --- 字型（大型二進位；OFL/Apache 可散布，但比照模型不入庫，dev 端本機 bundle，BYOF）---
 *.ttc
 *.ttf
+!engine/src/main/assets/fonts/NotoSansArabic-SemiBold.ttf
 *.otf
 
 # --- OS / 編輯器 ---

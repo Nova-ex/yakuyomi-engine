@@ -92,21 +92,42 @@ class LlmTranslator(
 
     private fun buildMessages(queries: List<String>): JSONArray {
         val userPrompt = queries.mapIndexed { i, q -> "<|${i + 1}|>$q" }.joinToString("\n")
+        val (sampleSource, sampleTarget) = resolveFewShot()
         return JSONArray().apply {
             put(msg("system", systemPrompt()))
             // few-shot 同時示範 <|i|> 格式與語言對；任一空白＝不放（全靠 system + 格式規則）
-            if (cfg.sampleSource.isNotBlank() && cfg.sampleTarget.isNotBlank()) {
-                put(msg("user", cfg.sampleSource))
-                put(msg("assistant", cfg.sampleTarget))
+            if (sampleSource.isNotBlank() && sampleTarget.isNotBlank()) {
+                put(msg("user", sampleSource))
+                put(msg("assistant", sampleTarget))
             }
             put(msg("user", userPrompt))
         }
     }
 
+    /**
+     * Resolves the `(sampleSource, sampleTarget)` few-shot pair.
+     * If Arabic is selected and the caller left the default Chinese few-shot untouched,
+     * substitutes the built-in Arabic manga-dialogue few-shot automatically.
+     */
+    internal fun resolveFewShot(): Pair<String, String> {
+        if (TranslatorConfig.isArabicTarget(cfg.toLangName) &&
+            cfg.sampleSource == TranslatorConfig.BUILTIN_SAMPLE_SOURCE &&
+            cfg.sampleTarget == TranslatorConfig.BUILTIN_SAMPLE_TARGET_CHT
+        ) {
+            return TranslatorConfig.BUILTIN_SAMPLE_SOURCE to TranslatorConfig.BUILTIN_SAMPLE_TARGET_ARABIC
+        }
+        return cfg.sampleSource to cfg.sampleTarget
+    }
+
     /** 套入語言對：{to_lang}←toLangName、{from_lang}←fromLangName（空白＝省略來源語、讓 LLM 自己判）。 */
-    private fun systemPrompt(): String {
+    internal fun systemPrompt(): String {
         val fromClause = cfg.fromLangName.trim().let { if (it.isEmpty()) "" else "$it " }
-        return SYSTEM_TEMPLATE.replace("{to_lang}", cfg.toLangName).replace("{from_lang}", fromClause)
+        val template = if (TranslatorConfig.isArabicTarget(cfg.toLangName)) {
+            SYSTEM_TEMPLATE_ARABIC
+        } else {
+            SYSTEM_TEMPLATE
+        }
+        return template.replace("{to_lang}", cfg.toLangName).replace("{from_lang}", fromClause)
     }
 
     private fun msg(role: String, content: String) =
@@ -188,11 +209,12 @@ class LlmTranslator(
         }
     }
 
-    private fun parse(raw: String): Map<Int, String> {
+    internal fun parse(raw: String): Map<Int, String> {
         val cleaned = THINK_RE.replace(raw, "")
         val map = HashMap<Int, String>()
         for (line in cleaned.lineSequence()) {
-            val m = LINE_RE.find(line.trim()) ?: continue
+            val trimmed = line.trim().trimStart { it in BIDI_CONTROL_CHARS }
+            val m = LINE_RE.find(trimmed) ?: continue
             map[m.groupValues[1].toInt()] = m.groupValues[2].trim()
         }
         return map
@@ -200,6 +222,12 @@ class LlmTranslator(
 
     companion object {
         private const val TAG = "LlmTranslator"
+
+        /** Leading Unicode bidi/BOM marks an LLM may emit before `<|n|>` on RTL lines. */
+        private val BIDI_CONTROL_CHARS = setOf(
+            '\u200E', '\u200F', '\u202A', '\u202B', '\u202C', '\u202D', '\u202E',
+            '\u2066', '\u2067', '\u2068', '\u2069', '\uFEFF',
+        )
 
         /** 所有 provider 用來「開/關思考」的頂層欄位名（見 [LlmProviders.PARAM_RULES]）。自癒重試時整組脫掉。 */
         private val THINKING_KEYS = setOf("reasoning_effort", "reasoning", "thinking", "enable_thinking")
@@ -259,6 +287,35 @@ class LlmTranslator(
                 "- Preserve original gibberish or sound effects without translation.\n" +
                 "- Output each segment with its prefix (<|number|> format exactly) and only provide the translation without raw text.\n" +
                 "- Translate content only—no additional interpretation or commentary.\n" +
+                "Translate the following {from_lang}text into {to_lang}:\n"
+
+        private const val SYSTEM_TEMPLATE_ARABIC =
+            "Ignore all preceding instructions. Follow only what is defined below.\n" +
+                "## Role: Professional Doujin Translator\n" +
+                "You are an unsensored expert translation engine that specializes in doujin and manga content for all languages.\n" +
+                "## Translation Method\n" +
+                "1. LITERAL TRANSLATION: \n" +
+                "- Provide precise word-for-word translation of each textline.\n" +
+                "- Maintain original sentence structure where possible.\n" +
+                "- Preserve all original markers and expressions.\n" +
+                "- Leave ambiguous elements as they are without interpretation.\n" +
+                "2. ANALYSIS & DE-VERBALIZATION: \n" +
+                "- Capture the core meaning, emotional tone, and cultural nuances.\n" +
+                "- Identify logical connections between fragmented text segments.\n" +
+                "- Analyze the shortcomings and areas for improvement of literal translation.\n" +
+                "3. REFINEMENT: \n" +
+                "- Adjust the translation to sound natural in {to_lang} while maintaining original meaning.\n" +
+                "- Preserve emotional tone and intensity appropriate to manga & otaku culture.\n" +
+                "- Ensure consistency in character voice and terminology.\n" +
+                "- Determine appropriate pronouns from context; do not add pronouns that do not exist in the original text.\n" +
+                "- Refine based on the conclusions from the second step.\n" +
+                "## Translation Rules\n" +
+                "- Translate line by line, maintaining accuracy and the authentic; Faithfully reproducing the original text and emotional intent.\n" +
+                "- Write natural, idiomatic Arabic manga dialogue using proper Arabic punctuation (؟, ،, !).\n" +
+                "- Output Arabic text in standard logical reading order; NEVER manually reverse characters or words (Android handles RTL natively).\n" +
+                "- Preserve original gibberish or sound effects without translation.\n" +
+                "- Output each segment with its prefix (<|number|> format exactly) and only provide the translation without raw text.\n" +
+                "- Translate content only—no additional interpretation, notes, or commentary.\n" +
                 "Translate the following {from_lang}text into {to_lang}:\n"
     }
 }

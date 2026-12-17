@@ -191,7 +191,14 @@ class Pipeline(
         // 排版（全 textRegions：kept 貼譯文、失敗區貼原文）
         val tRn = System.currentTimeMillis()
         EngineTrace.log("pipe.render.enter")
-        val finalPage = Renderer.render(cleaned, textRegions, cfg.render, typeface)
+        val renderCfg = if (cfg.render.targetLangName == TranslatorConfig.DEFAULT_TARGET_LANG &&
+            cfg.translator.toLangName != TranslatorConfig.DEFAULT_TARGET_LANG
+        ) {
+            cfg.render.copy(targetLangName = cfg.translator.toLangName)
+        } else {
+            cfg.render
+        }
+        val finalPage = Renderer.render(cleaned, textRegions, renderCfg, typeface)
         val renderMs = System.currentTimeMillis() - tRn
         EngineTrace.log("pipe.page.done")
 

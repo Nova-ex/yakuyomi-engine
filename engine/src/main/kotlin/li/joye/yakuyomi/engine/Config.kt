@@ -66,6 +66,10 @@ private const val DEFAULT_SAMPLE_SOURCE =
 private const val DEFAULT_SAMPLE_TARGET =
     "<|1|>好尷尬…我不想引人注目…我想消失…\n<|2|>你…沒事吧⁉\n<|3|>這傢伙是看不懂氣氛嗎…？"
 
+// Built-in Arabic manga-dialogue few-shot matching the <|i|> line-numbered protocol.
+private const val ARABIC_SAMPLE_TARGET =
+    "<|1|>هذا محرج… لا أريد لفت الأنظار… أريد أن أختفي…\n<|2|>أنت… هل أنت بخير؟!\n<|3|>ما خطب هذا الشخص، ألا يفهم الجو…؟"
+
 /**
  * 翻譯設定。**語言對可任意**（不寫死日→繁中，只是預設）：
  *  - [toLangName] = 目標語言（LLM 直接照這個翻）。
@@ -82,7 +86,7 @@ data class TranslatorConfig(
     val apiBase: String = "https://api.deepseek.com/chat/completions",  // 〔設定〕custom_openai 用
     // ⚠️ toLangName / fromLangName 預設被 fork :domain 的 TranslationPreferences.DEFAULT_TARGET_LANG /
     //   DEFAULT_SOURCE_LANG 鏡像（:domain 不能 import 引擎）。改這兩個請同步改那邊，否則 few-shot 判斷會 drift。
-    val toLangName: String = "Traditional Chinese (Taiwan, 台灣慣用的繁體中文用語)",  // 〔設定〕目標語言
+    val toLangName: String = DEFAULT_TARGET_LANG,  // 〔設定〕目標語言
     val fromLangName: String = "Japanese",          // 〔設定〕來源語言標註（空白＝讓 LLM 自己判）
     val sampleSource: String = DEFAULT_SAMPLE_SOURCE, // 〔設定〕few-shot 原文（空白＝不放範例）
     val sampleTarget: String = DEFAULT_SAMPLE_TARGET, // 〔設定〕few-shot 譯文（要跟 toLangName 同語言）
@@ -105,7 +109,39 @@ data class TranslatorConfig(
     val batchSize: Int = 8,              // m-i-t --batch-size：concurrent 模式＝同時並發頁數上限；merged 模式＝每 prompt 併幾頁
     val batchConcurrent: Boolean = true, // m-i-t --batch-concurrent：true＝逐頁分開請求、批內並發（防 truncation/幻覺）；false＝併大 prompt
     val filterText: String? = null,   // 〔設定〕config.filter_text：regex 命中譯文則濾掉該區（例 ".*badtext.*"）
-)
+) {
+    companion object {
+        const val DEFAULT_TARGET_LANG: String = "Traditional Chinese (Taiwan, 台灣慣用的繁體中文用語)"
+        const val ARABIC_TARGET_LANG: String = "Arabic (العربية)"
+
+        const val BUILTIN_SAMPLE_SOURCE: String = DEFAULT_SAMPLE_SOURCE
+        const val BUILTIN_SAMPLE_TARGET_CHT: String = DEFAULT_SAMPLE_TARGET
+        const val BUILTIN_SAMPLE_TARGET_ARABIC: String = ARABIC_SAMPLE_TARGET
+
+        /** Returns true if [toLangName] selects Arabic as the target language. */
+        fun isArabicTarget(toLangName: String): Boolean {
+            val normalized = toLangName.trim().lowercase()
+            if (normalized.isEmpty()) return false
+            return normalized == "ar" ||
+                normalized == "ara" ||
+                normalized.contains("arabic") ||
+                normalized.contains("العربية") ||
+                normalized.contains("عربي") ||
+                normalized.contains("عربى")
+        }
+
+        /**
+         * Returns the built-in `(sampleSource, sampleTarget)` few-shot pair for [toLangName].
+         * Traditional Chinese and Arabic have built-in manga-dialogue few-shots; other languages
+         * return `"" to ""` so mismatched examples are not sent.
+         */
+        fun defaultSamplesFor(toLangName: String): Pair<String, String> = when {
+            toLangName == DEFAULT_TARGET_LANG -> BUILTIN_SAMPLE_SOURCE to BUILTIN_SAMPLE_TARGET_CHT
+            isArabicTarget(toLangName) -> BUILTIN_SAMPLE_SOURCE to BUILTIN_SAMPLE_TARGET_ARABIC
+            else -> "" to ""
+        }
+    }
+}
 
 data class InpainterConfig(
     // 〔設定〕去字方法（真機 A/B 定案＝兩門別，皆純 NCNN；LaMa/逐格/auto 逐區路由/GPU 皆已退役移除）：
@@ -137,4 +173,6 @@ data class RenderConfig(
     // 縱中橫（tate-chu-yoko）：直排時把連續短 ASCII 串（2–4 字的數字/字母/!?）併成一格水平並排（年齡「20」、年份「2020」、「!?」不再上下堆疊歪頭讀）。
     // §4 第三層知情偏離：m-i-t/parity 逐字畫、無此邏輯；只影響直排內 ASCII 短串，CJK 不變。預設開、可關回逐字。
     val tateChuYoko: Boolean = true,
+    // Target language hint for font/layout selection (e.g. Arabic auto-selects bundled Arabic font + horizontal RTL).
+    val targetLangName: String = TranslatorConfig.DEFAULT_TARGET_LANG,
 )
